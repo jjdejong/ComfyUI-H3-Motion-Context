@@ -3,32 +3,20 @@
 Wire it between a stock H3 conditioning node and the sampler:
 
     MiniMaxH3ImageToVideo / MiniMaxH3ReferenceToVideo (or the t2v path)
-        -> H3 Motion Context
-        -> guider / sampler
+        -> H3 Motion Context      <- previous clip's latent, from Load Latent
+        -> guider / sampler       <- this node's latent into latent_image
 
-The held run is taken straight from the previous clip's latent when one
-is wired, or encoded from its frames in one VAE call when not. Either way
-each latent step stays one latent step, so the motion between frames
-lives inside the latent instead of being implied across separate stills.
-The run sits at the head of the delivered timeline, where the Trim node
-removes it, and the held audio goes on this clip's own timeline, ending
-at the join.
+The previous clip's last frames are written straight into this clip's own
+latent and locked with a noise mask of 0 (the masked hold). H3 feeds
+mask-0 frames to the model clean at the condition timestep, the same way
+it reads a keyframe, but inside the clip: no extra tokens and no redraw.
+The sound is held the same way, from the first held frame to the
+previous clip's real end, so it runs on unbroken across the join. The
+held frames sit at the head of the delivered timeline, where the Trim
+node removes them. Credit: Roycho (Geiru Context Suite), from seitanism
+(MultiRef).
 
-There are two ways to hold it (the hold setting):
-
-    masked    the default. The run is written into this clip's own latent
-              and locked with a noise mask of 0. H3 feeds mask-0 frames to
-              the model clean at the condition timestep, the same as a
-              pinned keyframe, but inside the clip: no extra tokens and no
-              redraw. The sound is held the same way, from the first held
-              frame to the previous clip's real end. The latent has to go
-              through this node into the sampler's latent_image.
-              Credit: Roycho (Geiru Context Suite), from seitanism
-              (MultiRef).
-    pinned    the run is pinned as extra keyframe rows. They cost tokens,
-              and the model redraws them in the clip's own head, a little
-              bright, then continues from that redraw. The only hold for
-              chaining from frames instead of a latent.
+This fork also supports pinned continuation from a latent or decoded frames.
 
 Geiru drop drops the previous clip's last 17 frames so they are made
 again. H3's last frames come out a little degraded, and the motion at the
@@ -37,20 +25,17 @@ the join in the next clip. Credit: Roycho, Geiru Context Suite.
 It is set here and only here: the node's geiru_drop output carries it to
 Trim, which cuts the dropped frames, and to Save Latent, which records it
 for H3 Chain Upscale.
-
-The choices that used to be widgets and had one right answer are
-constants now (ENCODE_MODE, ANCHOR_MODE, AUDIO_MODE, CROP below), with the
-losing branches kept so the failure they cause can be reproduced.
 """
 
 import gc
 import logging
 import os
 import re
+import stat
 
 import comfy.utils
-import folder_paths
 import node_helpers
+import folder_paths
 import torch
 
 try:
@@ -60,8 +45,9 @@ except ImportError:  # ComfyUI always ships safetensors; belt and braces
 
 from . import clip_record
 from .layout_contract import ensure as _ensure_layout_contract
-from .level_match import level_match
 from .layout_contract import is_checked as _layout_checked
+from .safe_paths import outside, tidy
+from .level_match import level_match
 
 try:
     import torchaudio
@@ -72,19 +58,19 @@ _LOG = logging.getLogger("h3_motion_context")
 
 
 def _ensure_layout_ok():
-    """Prove ComfyUI still places anchors the way this pack needs, once.
+    """Prove ComfyUI still places an audio keyframe the way this pack
+    needs, once.
 
-    This used to install two runtime patches. ComfyUI 0.34.0 does natively
-    what they existed to do, so the node now builds plain keyframe dicts
-    and only has to check that the arithmetic behind them still holds. See
-    layout_contract.py for what is checked and why it is not free.
+    The voice reference is an audio keyframe placed with a fractional,
+    negative anchor index so it ends exactly where the held sound starts.
+    That is legal arithmetic in the layout, but no stock node produces
+    one, so nothing upstream tests it. layout_contract.py checks it
+    before the first render. See it for what is checked and why.
 
-    Run on first use rather than at import, same as the patches were: the
-    pack sitting in custom_nodes should change nothing at all until you
-    actually chain a clip. The cost is that a failure shows up on the
-    first render instead of in the startup log.
+    Run on first use rather than at import: the pack sitting in
+    custom_nodes changes nothing until you actually chain a clip.
     """
-    _ensure_layout_contract("pinning a clip")
+    _ensure_layout_contract("holding a clip")
 
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
@@ -92,17 +78,8 @@ FPS = 24  # H3's native rate; audio latents run at 40 Hz, hence FRAME_RESCALE 5/
 FRAME_RESCALE = 5.0 / 3.0
 AUDIO_HZ = 40.0
 
-# Run lengths the video VAE's downscale formula max(1, (n - 5) // 17 * 5 + 2)
-# actually distinguishes. Anything between two grid points encodes to the same
-# number of latent steps as the lower one, but the steps then cover the FIRST
-# `covered` frames of the input rather than the last: encoding 10 frames yields
-# the same 2 steps as encoding 5, representing frames [-10..-6] of the source
-# clip instead of [-5..-1]. The pinned run would end five frames early and the
-# delivered clip would continue from the wrong instant. So off-grid requests
-# are snapped DOWN before slicing, keeping content and coverage in agreement.
-# The grid is 17m+5 and continues upward; the node only offers up to 56,
-# but the snap-down logic knows the higher points so an out-of-range
-# request lands on the nearest real one instead of being clamped to 39.
+# The only hold since 1.0. Still written into the latent's note (NOTE_KEY)
+# because other packs read it there.
 VIDEO_RUN_GRID = (124, 107, 90, 73, 56, 39, 22, 5, 1)
 
 # Settings that used to be widgets. Each had exactly one right answer, so
@@ -134,19 +111,10 @@ CROP = "disabled"
 HOLD_MODES = ("pinned", "masked")
 # Geiru Context's drop_last: the previous clip is treated as ending this
 # many frames early. A whole 1, 4, 4, 4, 4 cycle (17 frames, 5 steps).
+HOLD = "masked"
+# Geiru Context's drop_last: the previous clip is treated as ending this
+# many frames early. A whole 1, 4, 4, 4, 4 cycle (17 frames, 5 steps).
 GEIRU_FRAMES = 17
-
-
-def _output_linked(graph, unique_id, slot):
-    """True when any node in the run takes output `slot` of node
-    `unique_id` as an input."""
-    for spec in (graph or {}).values():
-        for value in ((spec or {}).get("inputs") or {}).values():
-            if (isinstance(value, (list, tuple)) and len(value) == 2
-                    and str(value[0]) == str(unique_id)
-                    and isinstance(value[1], int) and value[1] == int(slot)):
-                return True
-    return False
 
 
 def _drop_frames(geiru_drop):
@@ -295,8 +263,7 @@ def _steps_for_frames(n):
     Returns None when no whole number of steps covers n. The video VAE's
     steps alternate 1, 4, 4, 4, 4 pixel frames, so only certain totals are
     reachable: 1, 5, 9, ... and of the windows this node offers, 5, 22, 39
-    and 56 land on 2, 7, 12 and 17 steps. The 1-frame window does not,
-    because the last step of a clip spans 4 frames, not 1.
+    and 56 land on 2, 7, 12 and 17 steps.
     """
     k, covered = 0, 0
     while covered < n:
@@ -352,8 +319,8 @@ def _video_tail_from_latent(latent, n):
 
 
 def _voice_window(prev_frames, held_first, a_frames):
-    """Masked hold: the previous clip's sound to give as a reference, ahead
-    of the sound that is held.
+    """The previous clip's sound to give as a reference, ahead of the
+    sound that is held.
 
     prev_frames is the previous clip's length in frames, held_first the
     audio step where the held sound starts, a_frames audio_context_length.
@@ -434,9 +401,9 @@ def _audio_tail_from_latent(latent, a_frames):
 # Context did with it. A latent without it works the same.
 #
 #   from Load Latent      chain_folder, folder, clip_index, shot
-#   from Motion Context   hold, held ([first step, step count] or None),
-#                         context (True when a previous clip was held),
-#                         geiru_drop
+#   from Motion Context   hold, held ([first
+#                         step, step count] or None), context (True when a
+#                         previous clip was held), geiru_drop
 #   from another pack     upscale_guard (see UPSCALE_GUARD below)
 #
 # Other packs depend on these names: keep them. Search the pack for
@@ -475,10 +442,6 @@ class MiniMaxH3MotionContext:
                 "conditioning": ("CONDITIONING", {
                     "tooltip": "From your H3 conditioning node (Reference to "
                                "Video, Image to Video or Text to Video)."}),
-                "vae": ("VAE", {
-                    "tooltip": "The H3 video VAE. Only used when the previous "
-                               "clip comes in as frames instead of a "
-                               "latent."}),
                 "latent": ("LATENT", {
                     "tooltip": "The empty latent for this clip, the one you "
                                "would normally wire into the sampler."}),
@@ -546,6 +509,10 @@ class MiniMaxH3MotionContext:
                                "is no room and the sound switches at once."}),
             },
             "optional": {
+                "vae": ("VAE", {
+                    "tooltip": "The H3 video VAE. Only used when the previous "
+                               "clip comes in as frames instead of a "
+                               "latent."}),
                 "context_frames": ("IMAGE", {
                     "tooltip": "The previous clip's frames, if you chain from "
                                "frames instead of a latent. Pinned hold "
@@ -566,7 +533,7 @@ class MiniMaxH3MotionContext:
             },
             # the run's own list of nodes, read only to check that masked
             # hold's latent output is wired to something
-            "hidden": {"graph": "PROMPT", "unique_id": "UNIQUE_ID"},
+            "hidden": {"graph": "DYNPROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     # New outputs go last: saved graphs link outputs by position.
@@ -588,54 +555,46 @@ class MiniMaxH3MotionContext:
                    "real motion. Goes between your H3 conditioning node and "
                    "the sampler.")
 
-    def apply(self, conditioning, vae, latent, context_length,
-              audio_context_length=18, hold="masked", geiru_drop=False,
-              sound_release=12, context_frames=None, context_latent=None, audio_vae=None,
-              context_audio=None, graph=None, unique_id=None):
+    def apply(self, conditioning, latent, context_length,
+              audio_context_length=18, geiru_drop=False, sound_release=12,
+              context_latent=None, graph=None, unique_id=None,
+              vae=None, hold="masked", context_frames=None, audio_vae=None,
+              context_audio=None):
         drop = _drop_frames(geiru_drop)
         if context_latent is None and context_frames is None:
             return (conditioning, 0,
                     _with_note(latent, hold=hold, held=None, context=False,
                                geiru_drop=drop), drop)
-        if hold not in HOLD_MODES:
-            raise ValueError("h3_motion_context: hold must be one of %s, got "
-                             "%r" % (", ".join(HOLD_MODES), hold))
+        if hold == "pinned":
+            noted = context_latent
+            if drop:
+                if context_latent is not None:
+                    context_latent, _ = _drop_tail(context_latent, drop)
+                else:
+                    context_frames, context_audio = self._drop_pixels(
+                        context_frames, context_audio, drop)
+            cond, trim = self._pin(conditioning, vae, latent, context_length,
+                                   audio_context_length, context_frames,
+                                   context_latent, audio_vae, context_audio)
+            return (cond, trim,
+                    _with_note(latent, noted, hold=hold, held=None,
+                               context=True, geiru_drop=drop), drop)
 
-        if hold == "masked":
-            if context_latent is None:
-                raise ValueError(
-                    "h3_motion_context: masked hold needs context_latent "
-                    "(the previous clip's latent from Load Latent). Frames "
-                    "cannot be held this way; use pinned for them.")
-            if graph and unique_id is not None \
-                    and not _output_linked(graph, unique_id, 2):
-                # masked hold carries the frames in the latent output. With
-                # it unwired the sampler gets the empty latent, and the
-                # chain loses its join with no error anywhere. Workflows
-                # saved before 0.8 have no hold setting and load as masked.
-                raise ValueError(
-                    "h3_motion_context: hold is masked, but this node's "
-                    "latent output is not wired. Masked hold carries the "
-                    "previous clip in that output: wire it into the "
-                    "sampler's latent_image (in place of the empty latent), "
-                    "or set hold to pinned.")
-            return self._masked(conditioning, vae, latent, context_length,
-                                audio_context_length, drop, context_latent,
-                                sound_release) + (drop,)
-
-        noted = context_latent
-        if drop:
-            if context_latent is not None:
-                context_latent, _ = _drop_tail(context_latent, drop)
-            else:
-                context_frames, context_audio = self._drop_pixels(
-                    context_frames, context_audio, drop)
-        cond, trim = self._pin(conditioning, vae, latent, context_length,
-                               audio_context_length, context_frames,
-                               context_latent, audio_vae, context_audio)
-        return (cond, trim,
-                _with_note(latent, noted, hold=hold, held=None,
-                           context=True, geiru_drop=drop), drop)
+        if context_latent is None:
+            raise ValueError("Masked hold requires context_latent. Use pinned for decoded frames.")
+        graph = clip_record.live_graph(graph)
+        if str(unique_id) in graph \
+                and not clip_record.output_linked(graph, unique_id, 2):
+            # the held frames travel in the latent output. With it unwired
+            # the sampler gets the empty latent, and the chain loses its
+            # join with no error anywhere.
+            raise ValueError(
+                "h3_motion_context: this node's latent output is not wired. "
+                "It carries the previous clip's held frames: wire it into "
+                "the sampler's latent_image, in place of the empty latent.")
+        return self._hold(conditioning, latent, context_length,
+                          audio_context_length, drop, context_latent,
+                          sound_release) + (drop,)
 
     @staticmethod
     def _drop_pixels(frames, audio, drop):
@@ -656,8 +615,44 @@ class MiniMaxH3MotionContext:
             audio = {"waveform": waveform[..., :want], "sample_rate": sr}
         return frames, audio
 
-    def _masked(self, conditioning, vae, latent, context_length,
-                audio_context_length, drop, context_latent, sound_release=0):
+    @staticmethod
+    def _keep_keyframes(conditioning, frames, frame_count):
+        """The keyframes already on the conditioning that survive the hold.
+
+        A last_frame anchor, or an Add Guide anchor past the held head, is
+        a legitimate companion to a chained head: the held frames decide
+        how the clip starts, the anchor decides what happens where it
+        sits. Anchors inside the held head are dropped, because those
+        frames are already decided, and so is incoming sound-only
+        keyframe, because the held sound decides how this clip's sound
+        starts. An anchor past this clip's end is a wiring error.
+        Returns (conditioning, picture anchors dropped, sound dropped).
+        """
+        out, dropped, dropped_audio = [], [], 0
+        for emb, extra in conditioning:
+            d = dict(extra)
+            kept = []
+            for kf in d.get("minimax_keyframes") or []:
+                p = kf.get("resolved_frame_index", 0)
+                if p >= frame_count:
+                    raise ValueError(
+                        "h3_motion_context: the conditioning carries a "
+                        "keyframe anchored at frame %s, but this clip is "
+                        "only %d frames. Wire the conditioning and the "
+                        "latent from the same node." % (p, frame_count))
+                if "audio_latent" in kf and "latent" not in kf:
+                    dropped_audio += 1
+                    continue
+                if p < frames:
+                    dropped.append(p)
+                    continue
+                kept.append(dict(kf))
+            d["minimax_keyframes"] = kept
+            out.append([emb, d])
+        return out, dropped, dropped_audio
+
+    def _hold(self, conditioning, latent, context_length,
+              audio_context_length, drop, context_latent, sound_release=0):
         """Hold the previous clip's frames inside this clip's latent.
 
         picture   the previous clip's context_length frames (after the Geiru
@@ -671,9 +666,9 @@ class MiniMaxH3MotionContext:
                   2's sound latent).
         voices    an audio_context_length longer than the held sound gives
                   the model the rest as a reference: the previous clip's
-                  sound from before the held part, pinned as an audio
-                  keyframe that ends exactly where the held sound starts,
-                  at this clip's audio step 0. Voices heard earlier in the
+                  sound from before the held part, as an audio keyframe
+                  that ends exactly where the held sound starts, at this
+                  clip's audio step 0. Voices heard earlier in the
                   previous clip are then heard again. Otherwise no audio
                   keyframe.
         release   the held sound ends where H3's own sound starts. A hard
@@ -684,13 +679,11 @@ class MiniMaxH3MotionContext:
                   release never reaches back past the join (the held
                   frames' end), so the sound across the join stays exact.
 
-        Everything else Motion Context checks, and any keyframes on the
-        incoming conditioning past the head, go through the pinned path
-        first; its picture and sound keyframes are then taken back out.
         Credit: Roycho (Geiru Context Suite), from seitanism (MultiRef).
         """
         import comfy.nested_tensor
 
+        _ensure_layout_ok()
         noted = context_latent
         full_video, full_audio = _streams_from_latent(context_latent)[:2]
         full_steps = int(full_video.shape[-3])
@@ -701,56 +694,50 @@ class MiniMaxH3MotionContext:
             raise ValueError("h3_motion_context: %d frames is not a whole "
                              "number of latent steps" % frames)
 
-        cond, trim = self._pin(conditioning, vae, latent, str(frames),
-                               audio_context_length, None, context_latent,
-                               None, None)
-        if trim != frames:
-            raise RuntimeError("h3_motion_context: the pinned path trims %d "
-                               "frames, the masked hold holds %d"
-                               % (trim, frames))
-        out, removed, removed_audio = [], 0, 0
-        for emb, extra in cond:
-            d = dict(extra)
-            kept = []
-            for kf in d.get("minimax_keyframes") or []:
-                if "latent" in kf and "audio_latent" not in kf \
-                        and kf.get("resolved_frame_index", 0) < frames:
-                    removed += 1
-                    continue
-                if "audio_latent" in kf and "latent" not in kf:
-                    removed_audio += 1
-                    continue
-                kept.append(kf)
-            d["minimax_keyframes"] = kept
-            out.append([emb, d])
-        # the pinned path adds one audio keyframe per conditioning entry,
-        # its own; any more were already on the conditioning
-        theirs = removed_audio - len(cond)
-        if theirs > 0:
-            _LOG.warning("h3_motion_context: masked hold dropped %d audio "
-                         "keyframe(s) that came in on the conditioning: the "
-                         "held sound decides how this clip's sound starts",
-                         theirs)
-
         video, audio = _streams_from_latent(latent)[:2]
         prev_video = _streams_from_latent(context_latent)[0]
         unbatched = video.ndim == 4
         v = video.unsqueeze(0) if unbatched else video
         p = prev_video.unsqueeze(0) if prev_video.ndim == 4 else prev_video
         total, prev_total = int(v.shape[2]), int(p.shape[2])
+        if tuple(p.shape[3:]) != tuple(v.shape[3:]):
+            # a latent cannot be resized, and a resolution change
+            # mid-chain is nearly always a mistake, so say so plainly
+            raise ValueError(
+                "h3_motion_context: context_latent is %dx%d but this clip "
+                "is %dx%d. A latent cannot be resized, so the previous clip "
+                "has to be regenerated at this resolution, or the chain "
+                "restarted here."
+                % (int(p.shape[4]) * 16, int(p.shape[3]) * 16,
+                   int(v.shape[4]) * 16, int(v.shape[3]) * 16))
+        if int(p.shape[1]) != int(v.shape[1]):
+            raise ValueError(
+                "h3_motion_context: context_latent has %d channels, this "
+                "clip has %d. That is not an H3 video latent from the same "
+                "model." % (int(p.shape[1]), int(v.shape[1])))
         start = prev_total - steps
         if start < 0 or start % 5:
             raise ValueError("h3_motion_context: the previous clip's last %d "
                              "steps do not start a 1, 4, 4, 4, 4 cycle. Use "
                              "a clip length from the sync list (141 is "
                              "17n+5 and a multiple of 3)." % steps)
-        if tuple(p.shape[1:2]) != tuple(v.shape[1:2]) or \
-                tuple(p.shape[3:]) != tuple(v.shape[3:]):
-            raise ValueError("h3_motion_context: the previous clip is %s, "
-                             "this one %s" % (tuple(p.shape), tuple(v.shape)))
         if steps * 2 >= total:
             raise ValueError("h3_motion_context: a %d step clip is too short "
                              "to hold %d steps" % (total, steps))
+
+        out, dropped, dropped_audio = self._keep_keyframes(
+            conditioning, frames, _pixel_frames(total))
+        if dropped:
+            _LOG.warning(
+                "h3_motion_context: dropped %d keyframe anchor(s) at "
+                "frame(s) %s: the held head already decides frames 0..%d. "
+                "A last_frame anchor is kept.",
+                len(dropped), sorted(set(dropped)), frames - 1)
+        if dropped_audio:
+            _LOG.warning("h3_motion_context: dropped %d audio keyframe(s) "
+                         "that came in on the conditioning: the held sound "
+                         "decides how this clip's sound starts",
+                         dropped_audio)
 
         held = v.clone()
         held[:, :, :steps] = p[:, :, start:].to(device=v.device,
@@ -767,11 +754,23 @@ class MiniMaxH3MotionContext:
         first = int(round(FRAME_RESCALE * _pixel_frames(start)))
         a_steps = int(round(FRAME_RESCALE * held_frames))
         a_steps = min(a_steps, int(pa.shape[-1]) - first)
-        if a_steps < 1 or first + a_steps > int(pa.shape[-1]) or \
-                a_steps * 2 >= int(a.shape[-1]):
+        if a_steps < 1:
             raise ValueError("h3_motion_context: the previous clip's sound is "
-                             "too short to hold %d audio steps from step %d"
-                             % (a_steps, first))
+                             "too short: it ends at audio step %d, before the "
+                             "held part starts at step %d"
+                             % (int(pa.shape[-1]), first))
+        if a_steps * 2 >= int(a.shape[-1]):
+            need = _pixel_frames(total)
+            while int(round(FRAME_RESCALE * need)) <= a_steps * 2:
+                need += 17
+            raise ValueError("h3_motion_context: this clip is too short. At "
+                             "%d frames it cannot hold %d frames of the "
+                             "previous clip's sound%s. Make it %d frames or "
+                             "longer."
+                             % (_pixel_frames(total), held_frames,
+                                " (%d held and %d of Geiru drop)"
+                                % (frames, held_frames - frames)
+                                if held_frames > frames else "", need))
         if tuple(pa.shape[1:-1]) != tuple(a.shape[1:-1]):
             raise ValueError("h3_motion_context: the previous clip's sound is "
                              "%s, this one %s"
@@ -786,9 +785,9 @@ class MiniMaxH3MotionContext:
         for k in range(release):
             amask[..., a_steps - release + k] = (k + 1.0) / (release + 1.0)
         if int(sound_release) > 0 and release < int(sound_release):
-            _LOG.info("h3_motion_context: masked hold, sound release cut to "
-                      "%d of %d steps: it may not reach back past the join "
-                      "(audio step %d)%s", release, int(sound_release), join,
+            _LOG.info("h3_motion_context: sound release cut to %d of %d "
+                      "steps: it may not reach back past the join (audio "
+                      "step %d)%s", release, int(sound_release), join,
                       "; with Geiru drop off the held sound ends at the "
                       "join, so it switches at once" if not release else "")
         audio = a.squeeze(0) if audio.ndim == 3 else a
@@ -816,27 +815,26 @@ class MiniMaxH3MotionContext:
         result["noise_mask"] = comfy.nested_tensor.NestedTensor(
             (vmask, amask))
         # H3MC-HOOK: the latent output carries the note on every return of
-        # apply() (first clip, pinned, masked). held is [first step, step
-        # count]: which latent steps are the previous clip's.
-        result = _with_note(result, noted, hold="masked", held=[0, steps],
+        # apply(). held is [first step, step count]: which latent steps are
+        # the previous clip's.
+        result = _with_note(result, noted, hold=HOLD, held=[0, steps],
                             context=True, geiru_drop=drop)
-        _LOG.info("h3_motion_context: masked hold, latent steps 0..%d = "
-                  "frames 0..%d held from the previous clip (its steps "
-                  "%d..%d of %d, Geiru drop %d) with a noise mask of 0, %d "
-                  "picture keyframe(s) not pinned; sound: audio steps 0..%d "
-                  "held from the previous clip's audio steps %d..%d (to its "
-                  "end, released over its last %d); %s",
+        _LOG.info("h3_motion_context: latent steps 0..%d = frames 0..%d "
+                  "held from the previous clip (its steps %d..%d of %d, "
+                  "Geiru drop %d) with a noise mask of 0; sound: audio steps "
+                  "0..%d held from the previous clip's audio steps %d..%d "
+                  "(to its end, released over its last %d); %s",
                   steps - 1, frames - 1, start, prev_total - 1, full_steps,
-                  drop, removed, a_steps - 1, first, first + a_steps - 1,
-                  release,
-                  ("voices: its audio steps %d..%d (%.2fs) pinned as a "
-                   "reference just before the clip" % (
+                  drop, a_steps - 1, first, first + a_steps - 1, release,
+                  ("voices: its audio steps %d..%d (%.2fs) as a reference "
+                   "just before the clip" % (
                        window[0], window[1] - 1, voice_steps / AUDIO_HZ))
                   if window else
                   "no voice reference (audio_context_length %d reaches no "
                   "further back than the held sound)"
                   % int(audio_context_length))
-        return (out, trim, result)
+        return (out, frames, result)
+
 
     def _pin(self, conditioning, vae, latent, context_length,
              audio_context_length=18, context_frames=None,
@@ -1192,7 +1190,7 @@ class MiniMaxH3MotionContextTrim:
                     "tooltip": "The clip's frame rate. Must match Create "
                                "Video. H3 is 24."}),
                 "level_first_frame": ("BOOLEAN", {
-                    "default": True,
+                    "default": False,
                     "tooltip": "Pinned hold only. H3 makes the first new "
                                "frame after the join about 5% too bright, so "
                                "it flashes. This evens that one frame out to "
@@ -1234,7 +1232,7 @@ class MiniMaxH3MotionContextTrim:
                    "when joined.")
 
     def trim(self, images, trim_frames, audio=None, fps=24.0, match_tail=True,
-             level_first_frame=True, geiru_drop=None, last_clip=False):
+             geiru_drop=None, last_clip=False, level_first_frame=False):
         n = max(0, int(trim_frames))
         drop = _drop_frames(geiru_drop)
         if drop and last_clip:
@@ -1295,8 +1293,6 @@ class MiniMaxH3MotionContextTrim:
                     # real content to hide a seam. Leaving it short
                     # instead drifts every later clip earlier, and unlike
                     # the long case that error compounds down the chain.
-                    # This also restores what the vae path assumes when
-                    # it sets overhang to 0.
                     missing = want - have
                     waveform = torch.nn.functional.pad(waveform,
                                                        (0, missing))
@@ -1318,6 +1314,7 @@ class MiniMaxH3MotionContextTrim:
                       n, frames_left, n / float(fps))
 
         return (out_images, out_audio)
+
 
     @staticmethod
     def _level_first(images):
@@ -1344,9 +1341,9 @@ def _under_root(root, path, default=""):
     Relative paths join onto root. Compared case-insensitively where the
     filesystem is (normcase), so D:\\Temp and D:\\TEMP are the same root.
     """
-    root = os.path.realpath(root)
+    given, root = root, os.path.realpath(root)
     p = (path or "").strip().strip('"').strip("'") or default
-    if not p:
+    if not p or outside(p, root, given):
         return None
     resolved = os.path.realpath(p if os.path.isabs(p) else os.path.join(root, p))
     r, c = os.path.normcase(root), os.path.normcase(resolved)
@@ -1445,28 +1442,41 @@ def _resolve_latent_path(path, clip_index=0, folder="output"):
         "ComfyUI output directory." % ((path or "").strip() or "h3_context"))
 
 
-def _latent_folder(path):
-    """Directory that holds this chain's slot files, or None.
-
-    Refuses anything outside ComfyUI's output folder so Clear cannot
-    delete numbered safetensors elsewhere on disk.
-    """
+def _latent_folder(path, *, missing_ok=False):
+    """Resolve an explicit output subfolder, never a file's parent."""
+    if (not isinstance(path, str) or not path.strip()
+            or path != path.strip().strip('"').strip("'")
+            or ".." in re.split(r"[/\\]", path)
+            or path.rstrip("/\\").lower().endswith(".safetensors")):
+        raise ValueError("Choose an explicit Load folder under output.")
     c = _under_output(path)
-    if not c:
-        return None
-    if os.path.isdir(c):
-        return c
-    if os.path.isfile(c):
-        return os.path.dirname(c)
-    return None
+    root = os.path.realpath(folder_paths.get_output_directory())
+    if not c or os.path.normcase(c) == os.path.normcase(root):
+        raise ValueError("Choose a subfolder inside output, not output itself.")
+    try:
+        info = os.stat(c)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise ValueError("Load folder does not exist.") from None
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Load must point to a folder, not a single file.")
+    return c
 
 
 def _clip_slot_exists(latent_path, clip_index=1):
-    try:
-        _resolve_latent_path(latent_path, int(clip_index))
-        return True
-    except FileNotFoundError:
+    # Only a genuinely absent directory/slot means "make clip 1". Failed
+    # listings, broken links and other I/O errors must stop the controller.
+    folder = _latent_folder(latent_path, missing_ok=True)
+    if folder is None:
         return False
+    endings = ("_%05d.safetensors" % clip_index, "_clip%03d.safetensors" % clip_index)
+    for name in os.listdir(folder):
+        if name.endswith(endings):
+            if not stat.S_ISREG(os.stat(os.path.join(folder, name)).st_mode):
+                raise ValueError("The saved clip is not a regular file.")
+            return True
+    return False
 
 
 _CHAIN_SLOT_FILE = re.compile(
@@ -1474,9 +1484,10 @@ _CHAIN_SLOT_FILE = re.compile(
 )
 
 
-def _clear_clip_slots(latent_path):
+def _clear_clip_slots(latent_path, *, missing_ok=True):
     """Delete numbered chain slots. Custom filenames are left alone."""
-    folder = _latent_folder(latent_path)
+    # Nexus can clear takes even when no slots have been saved yet.
+    folder = _latent_folder(latent_path, missing_ok=missing_ok)
     if not folder:
         return 0
     removed = 0
@@ -1497,7 +1508,7 @@ def _clear_clip_slots(latent_path):
 
 
 def register_chain_routes():
-    """POST slot_exists / clear_latents for the Chain node's start and Clear."""
+    """Register the Chain node's slot check, preview and confirmed Clear."""
     try:
         from aiohttp import web
         from server import PromptServer
@@ -1509,19 +1520,48 @@ def register_chain_routes():
 
     from .csrf_guard import require_same_origin
 
+    async def target(request):
+        data = await request.json()
+        if not isinstance(data, dict) or data.get("folder") != "output":
+            raise ValueError("Select output on Load Latent.")
+        return data
+
     @server.routes.post("/h3_motion_context/slot_exists")
     @require_same_origin
     async def _slot_exists_route(request):
-        data = await request.json()
-        exists = _clip_slot_exists(data.get("latent_path") or "h3_context",
-                                   int(data.get("clip_index") or 1))
+        try:
+            data = await target(request)
+            exists = _clip_slot_exists(data.get("latent_path"),
+                                       int(data.get("clip_index", 1)))
+        except (ValueError, TypeError, OSError) as exc:
+            return web.json_response({"error": tidy(exc)}, status=400)
         return web.json_response({"exists": exists})
 
+    @server.routes.post("/h3_motion_context/clear_target")
     @server.routes.post("/h3_motion_context/clear_latents")
     @require_same_origin
     async def _clear_latents_route(request):
-        data = await request.json()
-        n = _clear_clip_slots(data.get("latent_path") or "h3_context")
+        try:
+            data = await target(request)
+            folder = _latent_folder(data.get("latent_path"))
+            root = os.path.realpath(folder_paths.get_output_directory())
+            name = os.path.relpath(folder, root)
+            if request.path.endswith("/clear_target"):
+                return web.json_response({"target": name})
+            if data.get("confirm") != name:
+                raise ValueError("Confirm the exact Load folder before clearing.")
+            queue = getattr(server, "prompt_queue", None)
+            if queue is None:
+                return web.json_response({"error": "Queue unavailable."}, status=503)
+            # ComfyUI's PromptQueue uses an RLock. Keep the idle check
+            # and deletion together so a worker cannot start in between.
+            with queue.mutex:
+                if queue.get_tasks_remaining():
+                    return web.json_response(
+                        {"error": "Wait until the render queue is idle."}, status=409)
+                n = _clear_clip_slots(folder, missing_ok=False)
+        except (ValueError, TypeError, OSError) as exc:
+            return web.json_response({"error": tidy(exc)}, status=400)
         return web.json_response({"removed": n})
 
     register_chain_routes._done = True
@@ -1603,7 +1643,7 @@ class MiniMaxH3MotionContextSaveLatent:
                                "refines it with exactly this prompt and these "
                                "references, without a text encoder."}),
             },
-            "hidden": {"graph": "PROMPT", "unique_id": "UNIQUE_ID"},
+            "hidden": {"graph": "DYNPROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("STRING",)
@@ -1616,9 +1656,9 @@ class MiniMaxH3MotionContextSaveLatent:
                    "the prompt, the LoRAs, any upscale protection and, "
                    "when wired, the conditioning, for Chain Upscale.")
 
-    def save(self, latent, filename_prefix, clip_index=0, metadata=None,
-             pin_frames=None, prompt=None, geiru_drop=None, conditioning=None, graph=None,
-             unique_id=None):
+    def save(self, latent, filename_prefix, clip_index=0, metadata=None, pin_frames=None,
+             prompt=None, geiru_drop=None, conditioning=None, graph=None,
+             unique_id=None, loras=None):
         if _st_save is None:
             raise RuntimeError("h3_motion_context: safetensors is not "
                                "available; cannot save latents.")
@@ -1668,7 +1708,17 @@ class MiniMaxH3MotionContextSaveLatent:
                 conditioning)
             tensors.update(cond_tensors)
             labels[clip_record.COND_LABEL] = structure
-        lora_note = self._record_loras(graph, unique_id, labels)
+        # loras is for callers that apply LoRAs themselves (Nexus), as
+        # [(file name, strength)] in the order applied. Not a node input:
+        # in a graph the LoRAs are read from the workflow instead.
+        if loras is not None:
+            labels.update(clip_record.lora_labels(
+                list(loras), lambda name: folder_paths.get_full_path("loras",
+                                                                     name)))
+            lora_note = (", LoRAs: %s" % labels[clip_record.LORAS_TEXT]
+                         if loras else ", no LoRAs")
+        else:
+            lora_note = self._record_loras(graph, unique_id, labels)
         _write_safetensors(path, tensors, labels)
         if conditioning is not None:
             self._check_conditioning(path, conditioning, labels)
@@ -1700,6 +1750,7 @@ class MiniMaxH3MotionContextSaveLatent:
         being run. One that cannot be read is recorded as a problem and
         warned about, never stops the save: Chain Upscale refuses that
         clip only if asked to use the clip's LoRAs."""
+        graph = clip_record.live_graph(graph)
         if not graph or unique_id is None:
             return ""
         loras, problem = clip_record.lora_chain(graph, unique_id)
@@ -1888,7 +1939,7 @@ class MiniMaxH3MotionContextChain:
     advancing into a missing file. segments > 0 stops Chain after that
     many clips; 0 keeps going until Stop. Reset only sets 0/1. Clear
     latents deletes numbered chain slots, not custom filenames.
-    Execute is a no-op; the buttons and two HTTP routes do the work.
+    Execute is a no-op; the buttons and HTTP routes do the work.
     """
 
     @classmethod

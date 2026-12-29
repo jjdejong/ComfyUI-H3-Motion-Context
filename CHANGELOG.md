@@ -8,6 +8,278 @@ rejected any keyframe anchor other than the first or last frame. That
 landed in ComfyUI 0.34.0. Every release through 0.33.4 has the older
 layout. Each entry below says which of the two it works with.
 
+## 1.2.0 - 2026-12-28
+
+Works with the same ComfyUI versions as 1.0.0.
+
+- **Online services as the LLM.** Under Enhancer, next to llama-server and My
+  own server, pick Online service: OpenRouter, ChatGPT, Gemini, Claude, or
+  Other for any more that speak the OpenAI chat API. It needs an API key and a
+  model name, and Find models lists them, with the free ones marked for
+  OpenRouter. A busy service is asked again by itself. Enhance, Describe and
+  Story all use it, nothing loads on your computer, and no extra package is
+  needed. Your prompts and reference pictures are sent to the service you
+  pick. See Online services in the README.
+- **The Story node can pick its LLM too.** Its LLM section now has the same
+  three choices as Nexus: llama-server, My own server or Online service. It is
+  still one setup, so a change on either node shows on both right away.
+- **The Story node shows what the LLM sees in your references.** Describe has
+  it look at a picture or video right away and write the note. Descriptions it
+  makes by itself while writing show in the box too, ready to change.
+- **Describe and Enhance show how they're going**, with a Stop button: how long
+  it has been and, for an online service, what it is waiting for.
+- **Pick the size of reference pictures.** Reference size now has Match, Size
+  and Max. Size asks for a short side from 256 to 2048, so big pictures don't
+  need shrinking by hand to find the balance between detail and speed. Thanks
+  to osi1880vr for the idea (#76).
+- **An API key for each server.** Your own server and every service keep
+  their own key, so switching between them doesn't mean typing it again.
+- **Enhance and Story catch references that don't exist.** When the LLM
+  writes about a picture, video or sound you didn't add, such as calling the
+  clip an edit of a video there isn't, it is asked once more. If that doesn't
+  help, the panel says what to fix.
+- **Fixed: Ollama ignored Thinking off** and thought before every answer,
+  which made Enhance and Story slower and could cut answers off. Thanks to
+  artokun for finding it, and for the Claude pull request (#77).
+
+## 1.1.2 - 2026-12-27
+
+Works with the same ComfyUI versions as 1.0.0.
+
+- **Fixed: Nexus cleared the model from RAM after every clip, also on the
+  24 GB and 32 GB+ memory settings,** which are meant to keep it there, so
+  the next clip loaded it again. After a clip or an upscale it now leaves only
+  the graphics card. ComfyUI can still push it out when RAM runs short. 8 GB
+  and 16 GB clear both, as before. Thanks to traithanhnam90 for the report.
+
+## 1.1.1 - 2026-12-27
+
+Works with the same ComfyUI versions as 1.0.0.
+
+- **Fixed: Chain on an audio track could stop with an error on the last
+  clip** ("the previous clip's sound is too short to hold 65 audio steps").
+  Nexus shortens the last clip to fit the end of the track, and could make it
+  too short to hold the clip before it. The error now names the right clip and
+  a length that works. Thanks to osi1880vr for the report (#75).
+- **Fixed: the low-res chain movie lost its last 17 frames with Geiru drop
+  on.** Nexus now keeps each clip's ending, picture and sound, and the movie
+  plays the last clip's. Leave Geiru drop on for the last clip: turning it off
+  there puts a 17-frame jump at the join before it. In a chain made before this
+  version, run only the last clip again, with the same seed and settings.
+  Thanks to jason-mightynice for the report (#74).
+- **Fixed: after Clear latents, a new film's chain movie could end with old
+  clips.** Nexus's Clear latents left the low-res clip videos behind. It now
+  deletes them too, so save a copy of any you want first. The chain movie,
+  upscales, saved copies and files you named yourself are kept.
+- **Clear upscales, next to Clear latents.** Deletes every clip's upscale,
+  leftovers from an old film included, and tells you how much space it frees
+  before the second click. The upscaled movie and saved copies are kept.
+- **Chain names can be in any language.** Japanese, Chinese, Korean and
+  accented letters became underscores, so two projects with names of the same
+  length shared one folder. A chain already saved in such a folder, `___` for
+  example, still opens from its workflow. In a new one, type the underscores.
+- **Story reads Japanese and Chinese dialogue marks.** Lines written with the
+  wide colon (`：`) lost their speaker, and were left out when the LLM wrote
+  them.
+- **Enter no longer saves a preset name half typed** in Japanese, Chinese or
+  Korean.
+- **Nexus stays in full screen when you add files.** References, first and
+  last frames and audio tracks are picked in a menu inside the panel, from
+  ComfyUI's input and output folders, with small previews and search. Story's
+  Add picture uses it too. Browse PC still opens your computer's own window.
+- **Start over asks in the button,** not in a popup.
+- **The Live preview switch stays as you set it,** for every workflow, preset
+  and new Nexus node on this ComfyUI. It still starts off.
+
+## 1.1.0 - 2026-12-27
+
+Works with the same ComfyUI versions as 1.0.0.
+
+- **Live preview in Nexus.** Switch it on above the low-res player and watch
+  the new clip take shape there while it samples: the whole new part,
+  looping at its real speed, step by step. It starts off, needs no other
+  pack, and never changes the clip. It is rough and blurry by default; with
+  `taeh3.safetensors` in `models/vae_approx` it is sharp (see the README).
+  Thanks to crombobularBoop for asking and Witsfool, whose own version
+  showed how well it works.
+- **Less stutter when you drag the workflow with big references loaded.**
+  The reference pictures and videos in Nexus and Story, and Nexus's first and
+  last frame, are now shown as small copies instead of the full-size files.
+  H3 still gets the originals. Thanks to Roycho for finding the cause and the
+  fix.
+- **Security: reference pictures have to be ordinary picture files.** Nexus and
+  Story no longer open formats that make another program run.
+
+## 1.0.2 - 2026-12-27
+
+Works with the same ComfyUI versions as 1.0.0.
+
+**Security fixes. Please update, above all if your ComfyUI can be reached
+from a network or runs on a rented machine.**
+
+- **Extra flags take speed, memory and sampling flags only.** Anything else
+  is refused and named in the panel. For other flags, start llama-server
+  yourself and pick My own server.
+- **My own server takes a plain address only,** and no longer follows a
+  server that sends it on to another address.
+- **Paths on another computer are refused** in latent paths, unless they are
+  in your own output folder, so an output folder on a NAS still works.
+- **Messages in the panels no longer show full folder paths,** and media
+  files have to be real video or sound files.
+
+## 1.0.1 - 2026-12-26
+
+Works with the same ComfyUI versions as 1.0.0.
+
+- **Nexus lists every sampler and scheduler your ComfyUI has**, including
+  the ones other packs add, such as RES4LYF's `beta57`, `bong_tangent` and
+  `res_2m`. One a workflow asks for that you don't have is marked missing
+  and stops the run with a message, instead of being swapped for another.
+- **Low-res quality (CRF)**, in Nexus's Video section, for the low-res
+  clips' own video files. It was fixed at 16, which is still the default.
+- **Basalt gives its memory back before a render.** With Basalt set as your
+  own server, Nexus and Story tell it to unload its model, and it loads
+  again when it's next needed. A switch under the server address turns this
+  off.
+- **Type to search for a LoRA** in Nexus. Click a LoRA's name and type any
+  part of it, or of its folder. Thanks to crombobularBoop for the idea.
+- **API key, model name and longest answer for your own LLM server**, under
+  its address in Nexus. The model name is for online services and servers
+  with several models. The key stays on this computer and is only sent to
+  that address. Thanks to mike0019799 for asking for the key and longer
+  answers.
+- **Thinking switch** in Nexus's Enhancer section, for Enhance and Story.
+  Until now only the Story node had it.
+- **Enhance has room to think.** With Thinking on, answers were cut off
+  because the thinking used up the space for the prompt.
+- **Text boxes keep growing at the bottom of the column.** Drag a box's handle
+  to the bottom edge and hold it there: the column moves up as the box gets
+  taller.
+- **Fixed: "Fetch timeout" after a minute.** Newer ComfyUI versions drop any
+  request that takes longer than 60 seconds, so a long Enhance or a big chain
+  movie finished but its result never reached the panel. The pack's requests
+  now wait as long as they need.
+- **Fixed: Nexus's clips could be locked on Windows.** Another user of the
+  same computer couldn't open them, and with ComfyUI's output on a network
+  drive the run could stop with "Access is denied" or WinError 59. Clips
+  made before this update keep their old permissions. To open them up, run
+  `icacls "C:\path\to\output\Nexus" /reset /T /C` once as the user that runs
+  ComfyUI. Thanks to jason-mightynice and osi1880vr for tracking it
+  down.
+- **Fixed: Motion Context stopped with "latent output is not wired" inside
+  loops** such as Easy Use's for loop, although it was wired. In a loop,
+  Save Latent now also records each clip's LoRAs and H3 Chain Prompt says
+  when a clip has no prompt. Thanks to jurgenprins for the report and Rfxan
+  for finding the cause.
+
+## 1.0.0 - 2026-12-25
+
+Requires ComfyUI 0.34.0 or newer. Use 0.3.1 on anything older.
+
+**Coming from 0.9: delete H3 Motion Context and H3 Motion Context Trim, add
+them again and rewire them.** Both lost settings, and ComfyUI stores a
+node's settings by position, so the old values land in the wrong boxes,
+sometimes without an error. Chains already on disk still work.
+
+**New: H3 Motion Context Nexus**, the whole job in one node. Models, prompt,
+clips, chaining, upscale, movie and players, with nothing to wire. It runs
+the same code as the separate nodes, which all stay.
+
+- Three modes: Text, First / Last and Reference (pictures, video, sound and
+  RefMods).
+- Every run of a clip is kept as a take. Switch between takes at any time;
+  each keeps its own upscale.
+- Low-res and upscaled players side by side, linked if you like, with joins
+  marked and a pixel viewer.
+- **Audio track:** load one song, voice or other sound and it plays under
+  the whole chain. Every clip finds its own part, H3 makes the picture to
+  it, and finished clips and movies carry the original sound.
+- Low-res refine, upscale, 48 fps, sharpening and the movie are built in.
+  Auto upscale can run on Approve or on every take.
+- **Story** is built in: switch the Prompt tab from Single clip to Story.
+- **Enhancer:** rewrites the prompt and describes your pictures with an LLM
+  on your own machine, through llama.cpp or any server that speaks the
+  OpenAI chat API.
+- Custom sigmas, ComfyUI's attention backends, Sage and Sparse Attention
+  (Sol-Attn, Spark or SLA). Spark needs ComfyUI 0.48.0 or newer.
+- A Memory setting plans for an 8, 16, 24 or 32 GB card. Auto reads yours.
+- **Plugins:** a node from another pack can run on every Nexus clip, with
+  its own section in the panel. Roycho's Geiru protection is the first. The
+  README has the rules for pack authors.
+- Presets, LoRAs with trigger words, a run timer, full screen, looks, and a
+  Help section found by search.
+
+**New: H3 Motion Context Story.** A local LLM writes a whole chained film
+from one idea: the plan, the dialogue and every clip's prompt, each picking
+up from what the last clip really ended on. One node, one output.
+
+- Dialogue is written for you, or taken word for word from your own lines.
+- Every beat and prompt can be edited. Beats you edit are locked, and the
+  plan is built around them. A steer changes the next clip only.
+- References can be added or swapped partway through a film.
+- **Music video:** your lyrics in place of dialogue, sung to your song.
+- Carries on a chain whose first clips were made without it.
+- Needs a capable LLM with a vision file. Qwen4 35B A3B is recommended. See
+  README, Story, Which LLM.
+
+**Removed**
+
+- **The pinned hold**, and the `hold` setting with it. The masked hold is
+  the only one now. It redraws nothing and costs no extra tokens.
+- **Chaining from frames.** Motion Context's `context_frames`,
+  `context_audio`, `audio_vae` and `vae` inputs are gone. Chain from the
+  latent, with Save Latent and Load Latent.
+- **Trim's `level_first_frame`.** It fixed the bright first frame the pinned
+  hold caused.
+- **H3 Refine Blend, H3 Join Match and H3 Sigmas Tail**, as announced in
+  0.8. Delete them if a workflow still has them.
+
+**Chain Upscale**
+
+- **Sharpen**, in the Video card. Crisps up the finished frames: soft edges
+  get sharper, crisp ones are left alone (contrast adaptive sharpening,
+  AMD's RCAS). 0 is off, 0.35 is gentle, 1 the strongest.
+- **Much faster decode and 48 fps on 8 and 16 GB cards.** Models now leave
+  the graphics card and RAM before those steps. On an 8 GB card, one clip's
+  48 fps step with FILM went from 590 seconds to 80. 24 and 32 GB cards keep
+  the RAM copy, as in 0.9.3.
+- **The player no longer slows a render down.** A video open in the panel,
+  even paused, took graphics card time from H3. While anything is queued or
+  running it now shows a still picture, and the video comes back
+  afterwards. Press play or click a tile to watch one anyway.
+- **LoRAs behind an If/Else Switch are recorded with the clip.** Before,
+  the clip was saved as having none, so "from the clip" refined it without
+  them and nothing said so. Clips made that way need a new low-res run, or
+  LoRAs set to "from the wire".
+- Replacing the upscale model or a recorded LoRA with another file of the
+  same name marks the clips made with it out of date.
+- **Stop** only stops this panel's own run, or takes it out of the queue if
+  it is still waiting.
+- **Redo clip** checks the run is good before it deletes anything.
+- A file that can't be deleted, such as one open in a player, is named in
+  an error instead of being skipped without a word.
+
+**The Chain node**
+
+- Only its own finished run moves the chain on. Before, any other workflow
+  finishing could.
+- It stops if the workflow, the folder or the clip numbers change during a
+  run, or if it can't tell whether clip 1 exists.
+- `segments` can be wired from a number node.
+- **Clear latents** shows the folder and asks you to confirm.
+
+**Sparse Hold**
+
+- **Works with `spark-attn`.** Spark reorders the picture before it picks
+  what to look at, so on 0.9 the rows kept at full attention were not the
+  join, and nothing said so. The join now stays in place.
+- Refuses `sink_conditioning` set to `text_and_audio`, which leaves the join
+  out when the clip has references.
+
+**H3 Disk Decode** remembers which video VAE made its frames, and won't
+resume a decode with a different one. Frames saved by an older version need
+a new `output_name`.
+
 ## 0.9.3 - 2026-12-09
 
 Requires ComfyUI 0.34.0 or newer. Use 0.3.1 on anything older.
@@ -393,8 +665,8 @@ Requires ComfyUI 0.34.0 or newer. Use 0.3.1 on anything older.
 
 Requires ComfyUI 0.34.0 or newer. Use 0.3.1 on anything older.
 
-- The mock harness no longer uses `importlib.import_module` (that YARA
-  hit flagged 0.5.x/0.6.0). `tests/` still ships, including the smoke
+- The mock harness no longer imports modules by name (the registry's scan
+  flagged 0.5.x/0.6.0 for it). `tests/` still ships, including the smoke
   test, seam probe, freeze detect, and level step.
 - Clear latents and slot-exists POST routes require Origin to match Host
   (CSRF). Latent paths must stay inside ComfyUI's output folder.

@@ -51,9 +51,9 @@ def _checkpoint_path_parts(checkpoint_prefix):
 
 def _save_tile_checkpoint(latent, checkpoint_prefix, tile_number,
                           metadata=None):
-    path, = MiniMaxH3MotionContextSaveLatent().save(
+    saved = MiniMaxH3MotionContextSaveLatent().save(
         latent, checkpoint_prefix, clip_index=tile_number, metadata=metadata)
-    return path
+    return saved["result"][0]
 
 
 def _latest_tile_checkpoint(checkpoint_prefix):
@@ -755,10 +755,10 @@ class MiniMaxH3LoopingSampler(io.ComfyNode):
             target = _copy_latent(targets[tile_index])
             head_trim = 0
             if previous is not None:
-                conditioning, trim_frames = MiniMaxH3MotionContext().apply(
+                conditioning, trim_frames, _, _ = MiniMaxH3MotionContext().apply(
                     conditioning=conditioning, vae=vae, latent=target,
                     context_length=str(context_frames),
-                    audio_context_length=0, context_latent=previous)
+                    audio_context_length=0, context_latent=previous, hold="pinned")
                 head_trim = trim_frames
             tail_trim = 0
             has_end_anchor = (

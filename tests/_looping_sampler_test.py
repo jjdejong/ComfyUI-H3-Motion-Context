@@ -291,7 +291,7 @@ def main():
     def fake_context(self, conditioning, vae, latent, context_length,
                      audio_context_length=0, context_latent=None, **kwargs):
         context_latents.append(context_latent)
-        return conditioning, int(context_length)
+        return conditioning, int(context_length), latent, 0
 
     looping.MiniMaxH3MotionContext.apply = fake_context
     calls.clear()
